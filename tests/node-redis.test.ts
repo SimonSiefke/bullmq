@@ -12,6 +12,7 @@ import {
   afterAll,
   beforeEach,
   afterEach,
+  vi,
 } from 'vitest';
 import { createClient, type RedisClientType } from 'redis';
 import {
@@ -22,7 +23,7 @@ import {
   Job,
   RedisConnection,
 } from '../src/classes';
-import { IRedisClient } from '../src/interfaces';
+import { ConnectionOptions, IRedisClient } from '../src/interfaces';
 import { randomUUID } from '../src/utils';
 
 const redisHost = process.env.REDIS_HOST || 'localhost';
@@ -394,6 +395,91 @@ describe('node-redis adapter', () => {
         await raw.quit();
         RedisConnection.clientFactory = savedFactory;
       }
+    });
+
+    describe('when instances that share a raw client are closed', () => {
+      const events = ['ready', 'error', 'end', 'reconnecting'];
+      const queueName = `test-nr-shared-${randomUUID()}`;
+      let raw: RedisClientType;
+      let onError: ReturnType<typeof vi.fn>;
+
+      const countListeners = () =>
+        events.map(event => raw.listenerCount(event));
+
+      beforeEach(async () => {
+        onError = vi.fn();
+        raw = createClient({
+          url: `redis://${redisHost}:${redisPort}`,
+        }) as RedisClientType;
+        raw.on('error', onError as () => void);
+        await raw.connect();
+      });
+
+      afterEach(async () => {
+        await cleanQueue(queueName);
+        await raw.quit();
+      });
+
+      it.each([
+        [
+          'Queue',
+          (connection: ConnectionOptions) =>
+            new Queue(queueName, { connection, prefix }),
+        ],
+        [
+          'Worker',
+          (connection: ConnectionOptions) =>
+            new Worker(queueName, async () => {}, { connection, prefix }),
+        ],
+        [
+          'FlowProducer',
+          (connection: ConnectionOptions) =>
+            new FlowProducer({ connection, prefix }),
+        ],
+      ])('should remove the listeners of a %s', async (_name, create) => {
+        const before = countListeners();
+
+        const instance = create(raw);
+        await instance.waitUntilReady();
+        await instance.close();
+
+        expect(countListeners()).toEqual(before);
+        expect(await raw.ping()).toBe('PONG');
+      });
+
+      it('should remove the listeners when closed before it was ready', async () => {
+        const before = countListeners();
+
+        const queue = new Queue(queueName, { connection: raw, prefix });
+        const backendReady = queue.waitUntilReady();
+        await queue.close();
+        await backendReady;
+
+        expect(countListeners()).toEqual(before);
+      });
+
+      it('should keep the events of another open queue', async () => {
+        const closed = new Queue(queueName, { connection: raw, prefix });
+        const open = new Queue(queueName, { connection: raw, prefix });
+        await Promise.all([closed.waitUntilReady(), open.waitUntilReady()]);
+        const openErrors = vi.fn();
+        open.on('error', openErrors);
+        await closed.close();
+
+        const reconnected = new Promise(resolve => raw.once('ready', resolve));
+        await rawClient.sendCommand([
+          'CLIENT',
+          'KILL',
+          'ID',
+          `${await raw.clientId()}`,
+        ]);
+        await reconnected;
+
+        expect(onError).toHaveBeenCalledTimes(1);
+        expect(openErrors).toHaveBeenCalledTimes(1);
+        expect(await open.getJobCounts('waiting')).toEqual({ waiting: 0 });
+        await open.close();
+      });
     });
   });
 });

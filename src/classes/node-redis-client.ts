@@ -70,6 +70,7 @@ export interface NodeRedisRawClient {
   options?: Record<string, unknown>;
 
   on(event: string, listener: (...args: any[]) => void): this;
+  off?(event: string, listener: (...args: any[]) => void): unknown;
   connect(): Promise<unknown>;
   close?(): Promise<void>;
   destroy(): void | Promise<void>;
@@ -199,6 +200,7 @@ class NodeRedisAdapter<TClient extends NodeRedisRawClient>
   private destroying = false;
   private connectPromise: Promise<void> | undefined;
   private connectionName: string | undefined;
+  private readonly clientListeners: [string, (...args: any[]) => void][] = [];
 
   /**
    * Expose connection status using the vocabulary that
@@ -252,7 +254,7 @@ class NodeRedisAdapter<TClient extends NodeRedisRawClient>
     // event until CLIENT SETNAME completes so that callers waiting for
     // 'ready' (e.g. RedisConnection.waitUntilReady) see the name already
     // applied.
-    raw.on('ready', () => {
+    this.listen('ready', () => {
       this.hasConnected = true;
       if (this.connectionName) {
         this.raw.clientSetName(this.connectionName).then(
@@ -263,7 +265,7 @@ class NodeRedisAdapter<TClient extends NodeRedisRawClient>
         this.emit('ready');
       }
     });
-    raw.on('error', (err: Error) => {
+    this.listen('error', (err: Error) => {
       // Suppress the expected DisconnectsClientError that node-redis emits
       // when destroy() is called intentionally (e.g. during close/disconnect).
       if (this.destroying && isConnectionClosedError(err)) {
@@ -271,8 +273,8 @@ class NodeRedisAdapter<TClient extends NodeRedisRawClient>
       }
       this.emit('error', err);
     });
-    raw.on('end', () => this.emit('close'));
-    raw.on('reconnecting', () => this.emit('reconnecting'));
+    this.listen('end', () => this.emit('close'));
+    this.listen('reconnecting', () => this.emit('reconnecting'));
 
     // Auto-connect eagerly, like ioredis does in its constructor.
     // This ensures commands can be issued immediately without an
@@ -289,6 +291,22 @@ class NodeRedisAdapter<TClient extends NodeRedisRawClient>
         },
       );
     }
+  }
+
+  private listen(event: string, listener: (...args: any[]) => void): void {
+    this.raw.on(event, listener);
+    this.clientListeners.push([event, listener]);
+  }
+
+  /**
+   * Removes the listeners from the raw client. A raw client that is owned by the
+   * caller outlives the adapters that BullMQ creates for it.
+   */
+  detach(): void {
+    for (const [event, listener] of this.clientListeners) {
+      this.raw.off?.(event, listener);
+    }
+    this.clientListeners.length = 0;
   }
 
   // ---------------------------------------------------------------
