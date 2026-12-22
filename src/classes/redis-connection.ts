@@ -191,6 +191,7 @@ export class RedisConnection extends EventEmitter {
 
   private readonly opts: RedisOptions;
   private readonly initializing: Promise<RedisClient>;
+  private hasOwnAdapter = false;
 
   private version: string;
   protected packageVersion = packageVersion;
@@ -243,6 +244,7 @@ export class RedisConnection extends EventEmitter {
       // auto-detecting the driver (ioredis / node-redis / Bun) so callers can
       // pass a native client directly without setting a clientFactory.
       this._client = wrapRedisInstance(opts);
+      this.hasOwnAdapter = this._client !== opts;
 
       // Test if the redis instance is using keyPrefix
       // and if so, throw an error.
@@ -810,6 +812,14 @@ export class RedisConnection extends EventEmitter {
         this._client.off('ready', this.handleClientReady);
 
         decreaseMaxListeners(this._client, 3);
+
+        if (this.extraOptions.shared && this.hasOwnAdapter) {
+          // The caller's client stays open. An init() that is still running
+          // needs the events of the adapter to settle.
+          const detach = () =>
+            (this._client as { detach?: () => void }).detach?.();
+          this.initializing.then(detach, detach);
+        }
 
         this.removeAllListeners();
         this.status = 'closed';
